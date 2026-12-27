@@ -330,7 +330,7 @@
 		};
 	});
 
-		function normalizePath(path: string): string {
+	function normalizePath(path: string): string {
 		return path.replace(/\/+$/, '') || '/';
 	}
 
@@ -591,40 +591,29 @@
 	</div>
 {/if}
 
-<div class="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 {!activeFile ? 'sm:py-10' : ''}">
+<div class="mx-auto w-full max-w-7xl px-4 sm:px-6 {!activeFile ? 'py-6 sm:py-10' : 'py-4 sm:py-5'}">
 	<!-- Header -->
-	<header
-		class={!activeFile
-			? 'mb-8 text-center'
-			: 'mb-4 flex flex-wrap items-baseline justify-between gap-2'}
-	>
-		<div>
-			<h1
-				class="font-bold tracking-tight text-slate-900 {!activeFile
-					? 'text-3xl sm:text-4xl'
-					: 'text-xl'}"
-			>
+	{#if !activeFile}
+		<header class="mb-8 text-center">
+			<h1 class="text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">
 				SafeHex
-				{#if !activeFile}
-					<span class="block text-xl font-semibold text-indigo-600 sm:inline sm:text-3xl">
-						· Binary &amp; Archive Inspector
-					</span>
-				{/if}
+				<span class="block text-xl font-semibold text-indigo-600 sm:inline sm:text-3xl">
+					· Binary &amp; Archive Inspector
+				</span>
 			</h1>
-			{#if !activeFile}
-				<p class="mx-auto mt-2.5 max-w-xl text-sm leading-relaxed text-balance text-slate-600">
-					Inspect suspicious archives, check true magic bytes, detect Zip-Slip or zip bombs, analyze
-					Shannon entropy, extract strings, and browse multi-gigabyte binaries directly in browser
-					memory.
-				</p>
-			{/if}
-		</div>
-		{#if activeFile}
+			<p class="mx-auto mt-2.5 max-w-xl text-sm leading-relaxed text-balance text-slate-600">
+				Inspect suspicious archives, check true magic bytes, detect Zip-Slip or zip bombs, analyze
+				Shannon entropy, extract strings, and browse multi-gigabyte binaries directly in browser
+				memory.
+			</p>
+		</header>
+	{:else}
+		<div class="mb-3 flex justify-end">
 			<p class="text-[11px] font-medium text-slate-500">
 				100% browser-side · Read-only sandbox analysis
 			</p>
-		{/if}
-	</header>
+		</div>
+	{/if}
 
 	{#if !activeFile}
 		<!-- Empty State -->
