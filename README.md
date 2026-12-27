@@ -2,6 +2,8 @@
 
 A fast, privacy-first **archive, binary, and hex inspector** that runs entirely in your browser. Inspect suspicious archives without auto-extracting them, verify true magic bytes, decode common file headers read-only, visualize Shannon entropy, search hex/text patterns, extract readable strings, and browse multi-gigabyte binaries — **zero uploads, zero auto-extraction, zero server storage**.
 
+**Live Demo:** [safehex.netlify.app/](https://safehex.netlify.app/) 
+
 ## Why SafeHex?
 
 Unknown binaries, encrypted containers, and untrusted archives are sensitive and potentially risky. Online file analyzers require uploading files to a remote server, while blind extraction can expose your system to Zip-Slip paths or zip bombs. **SafeHex** performs every inspection step locally and read-only inside a dedicated Web Worker in browser memory using native Web APIs (`File.slice()`, `DataView`, and Web Workers).
