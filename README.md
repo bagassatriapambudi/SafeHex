@@ -89,7 +89,7 @@ SafeHex/
 
 ```bash
 # 1. Clone the repository
-git clone [https://github.com/bgst-p/SafeHex.git](https://github.com/bgst-p/SafeHex.git)
+git clone https://github.com/bagassatriapambudi/SafeHex.git
 cd SafeHex
 
 # 2. Install dependencies
