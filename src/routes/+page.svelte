@@ -607,12 +607,6 @@
 				memory.
 			</p>
 		</header>
-	{:else}
-		<div class="mb-3 flex justify-end">
-			<p class="text-[11px] font-medium text-slate-500">
-				100% browser-side · Read-only sandbox analysis
-			</p>
-		</div>
 	{/if}
 
 	{#if !activeFile}
