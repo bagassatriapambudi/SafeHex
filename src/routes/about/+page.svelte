@@ -23,7 +23,7 @@
 			name: 'Web File, DataView & Worker APIs',
 			role: 'Client-Side Binary Engine',
 			description:
-				'Paged slice reading via File.slice(), binary header parsing via DataView, Shannon entropy calculations, string extraction, and signature matching run locally inside browser memory and Web Workers with zero uploads.',
+				'Paged slice reading via File.slice(), binary header parsing via DataView, chunk-by-chunk SHA-256/SHA-1 hashing, Shannon entropy calculations, string extraction, binary diffing, YARA-lite scanning, and signature matching run locally inside browser memory and Web Workers with zero uploads.',
 			license: 'Built-in Web API',
 			url: 'https://developer.mozilla.org/en-US/docs/Web/API/File_API'
 		},
@@ -59,7 +59,8 @@
 		<p class="mt-2 text-sm leading-relaxed text-slate-600">
 			Inspecting unknown binaries, encrypted containers, or archive files should never require
 			sending them to a remote server or executing them locally. <strong>SafeHex</strong> analyzes every
-			byte strictly read-only in browser memory — zero uploads, zero execution, zero storage.
+			byte strictly read-only in browser memory — zero uploads, zero execution, zero storage, and ready
+			to work offline after the first load.
 		</p>
 
 		<div class="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -67,8 +68,8 @@
 				<h3 class="text-sm font-semibold text-slate-900">Virtualized Hex &amp; Byte Inspector</h3>
 				<p class="mt-1 text-xs leading-relaxed text-slate-600">
 					Scroll smoothly through large files using paged 4 KiB slices, jump directly to hex or
-					decimal offsets, navigate with keyboard arrows, bookmark bytes, and toggle
-					uppercase/lowercase hex output.
+					decimal offsets with byte-range highlights, navigate with keyboard arrows, bookmark bytes,
+					and toggle uppercase/lowercase hex output.
 				</p>
 			</div>
 
@@ -85,15 +86,34 @@
 				<h3 class="text-sm font-semibold text-slate-900">Entropy, Strings &amp; Byte Search</h3>
 				<p class="mt-1 text-xs leading-relaxed text-slate-600">
 					Spot packed, compressed, or encrypted regions with the entropy bar, inspect extracted
-					printable strings, and search raw hex patterns (with wildcards) or text bytes.
+					printable strings, compute chunk-by-chunk SHA-256/SHA-1 hashes above 64 MiB, and search
+					raw hex patterns (with wildcards) or text bytes.
 				</p>
 			</div>
 
 			<div class="rounded-xl border border-slate-100 bg-slate-50/80 p-4">
 				<h3 class="text-sm font-semibold text-slate-900">Archive Tree &amp; Risk Rules</h3>
 				<p class="mt-1 text-xs leading-relaxed text-slate-600">
-					Preview archive contents with severity summaries and sanitized filenames before opting to
-					extract any entry locally.
+					Filter archive entries, review Zip-Slip and zip bomb severity summaries, and inspect
+					sanitized filenames before opting to extract any single entry locally with CRC-32
+					verification.
+				</p>
+			</div>
+
+			<div class="rounded-xl border border-slate-100 bg-slate-50/80 p-4">
+				<h3 class="text-sm font-semibold text-slate-900">Binary Diff</h3>
+				<p class="mt-1 text-xs leading-relaxed text-slate-600">
+					Compare two local files inside the Web Worker to detect differing byte regions and jump
+					directly to matching offsets in the primary file.
+				</p>
+			</div>
+
+			<div class="rounded-xl border border-slate-100 bg-slate-50/80 p-4">
+				<h3 class="text-sm font-semibold text-slate-900">YARA-lite &amp; Report Export</h3>
+				<p class="mt-1 text-xs leading-relaxed text-slate-600">
+					Scan files with built-in or imported custom JSON rules inside the Web Worker, and export
+					JSON or Markdown reports containing findings, hashes, entropy, strings, bookmarks, and
+					rule matches.
 				</p>
 			</div>
 		</div>
