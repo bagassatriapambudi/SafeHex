@@ -1,0 +1,11 @@
+{
+	"name": "SafeHex — Binary & Archive Inspector",
+	"short_name": "SafeHex",
+	"description": "Privacy-first client-side archive, binary, and hex inspector. Zero uploads, zero auto-extraction.",
+	"start_url": "/",
+	"scope": "/",
+	"display": "standalone",
+	"background_color": "#f8fafc",
+	"theme_color": "#4f46e5",
+	"categories": ["utilities", "developer", "security"]
+}

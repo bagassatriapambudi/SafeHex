@@ -1,5 +1,12 @@
-import type { InspectionReport, RiskSeverity } from '../types/inspector';
+import type {
+	ExportExtras,
+	ExtractedString,
+	InspectionReport,
+	RiskSeverity,
+	BinaryDiffReport
+} from '../types/inspector';
 import { classifyEntropy } from './entropy';
+import { escapeBidiChars } from './riskRules';
 
 export function formatBytes(bytes: number): string {
 	if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
@@ -110,14 +117,45 @@ export function downloadBlob(blob: Blob, fileName: string) {
 	setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function exportReportAsJson(report: InspectionReport) {
-	const json = JSON.stringify(report, null, 2);
+function mdEscapeCell(value: string): string {
+	return escapeBidiChars(value).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
+function countStringTags(strings: ExtractedString[]) {
+	const counts = { url: 0, email: 0, ip: 0, path: 0 };
+	for (const s of strings) {
+		if (s.tag) counts[s.tag]++;
+	}
+	return counts;
+}
+
+export function exportReportAsJson(report: InspectionReport, extras: ExportExtras = {}) {
+	const strings = extras.extractedStrings ?? [];
+	const payload = {
+		...report,
+		fileNameSafe: escapeBidiChars(report.fileName),
+		entropy: {
+			overall: extras.entropyOverall ?? report.overallEntropy,
+			blocks: extras.entropyBlocks ?? []
+		},
+		bookmarks: extras.bookmarks ?? [],
+		strings: {
+			hasRun: extras.extractedStrings !== undefined,
+			total: strings.length,
+			truncated: extras.stringsTruncated ?? false,
+			iocCounts: countStringTags(strings),
+			items: strings
+		},
+		yara: extras.yaraSummary ?? null
+	};
+	const json = JSON.stringify(payload, null, 2);
 	const base = report.fileName.replace(/[^\w.-]/g, '_').slice(0, 80) || 'file';
 	downloadBlob(new Blob([json], { type: 'application/json' }), `safehex-${base}.report.json`);
 }
 
-export function exportReportAsMarkdown(report: InspectionReport) {
+export function exportReportAsMarkdown(report: InspectionReport, extras: ExportExtras = {}) {
 	const lines: string[] = [];
+	const overallEntropy = extras.entropyOverall ?? report.overallEntropy;
 	const sigText =
 		report.detectedSignatures.length > 0
 			? report.detectedSignatures
@@ -128,7 +166,7 @@ export function exportReportAsMarkdown(report: InspectionReport) {
 					.join('; ')
 			: 'Unknown / Unmatched';
 
-	lines.push(`# SafeHex Inspection Report: \`${report.fileName}\``);
+	lines.push(`# SafeHex Inspection Report: \`${escapeBidiChars(report.fileName)}\``);
 	lines.push('');
 	lines.push(`- **Inspected At:** ${report.inspectedAt}`);
 	lines.push(
@@ -137,18 +175,17 @@ export function exportReportAsMarkdown(report: InspectionReport) {
 	lines.push(`- **Extension:** ${report.extension ? `.${report.extension}` : 'None'}`);
 	lines.push(`- **Detected Signatures:** ${sigText}`);
 
-	if (report.overallEntropy !== null) {
-		const info = classifyEntropy(report.overallEntropy);
-		lines.push(
-			`- **Sampled Shannon Entropy:** ${report.overallEntropy.toFixed(2)} / 8.00 (${info.label})`
-		);
+	if (overallEntropy !== null) {
+		const info = classifyEntropy(overallEntropy);
+		lines.push(`- **Shannon Entropy:** ${overallEntropy.toFixed(2)} / 8.00 (${info.label})`);
 	}
 
 	if (report.hashes) {
-		lines.push(`- **SHA-256:** \`${report.hashes.sha256}\``);
-		lines.push(`- **SHA-1:** \`${report.hashes.sha1}\``);
+		const modeNote = report.hashes.mode === 'streaming' ? ' *(streaming)*' : '';
+		lines.push(`- **SHA-256:** \`${report.hashes.sha256}\`${modeNote}`);
+		lines.push(`- **SHA-1:** \`${report.hashes.sha1}\`${modeNote}`);
 	} else {
-		lines.push('- **Hashes:** Skipped or file exceeds 256 MiB hashing cap');
+		lines.push('- **Hashes:** Disabled by user');
 	}
 
 	if (report.headerSections.length > 0) {
@@ -160,8 +197,11 @@ export function exportReportAsMarkdown(report: InspectionReport) {
 			lines.push('| Field | Value | Offset |');
 			lines.push('| :--- | :--- | :--- |');
 			for (const field of section.fields) {
-				const off = field.offset !== undefined ? `\`0x${formatHexOffset(field.offset, 2)}\`` : '—';
-				lines.push(`| ${field.label} | ${field.value} | ${off} |`);
+				const off =
+					field.offset !== undefined
+						? `\`0x${formatHexOffset(field.offset, 2)}\`${field.length && field.length > 1 ? ` (${field.length} B)` : ''}`
+						: '—';
+				lines.push(`| ${mdEscapeCell(field.label)} | ${mdEscapeCell(field.value)} | ${off} |`);
 			}
 		}
 	}
@@ -177,7 +217,20 @@ export function exportReportAsMarkdown(report: InspectionReport) {
 			const off =
 				finding.offset !== undefined ? ` (offset \`0x${formatHexOffset(finding.offset, 2)}\`)` : '';
 			lines.push(
-				`- **[${finding.severity.toUpperCase()}] ${finding.title}**${off} — ${finding.description}`
+				`- **[${finding.severity.toUpperCase()}] ${escapeBidiChars(finding.title)}**${off} — ${escapeBidiChars(finding.description)}`
+			);
+		}
+	}
+
+	if (report.externalRefs && report.externalRefs.length > 0) {
+		lines.push('');
+		lines.push(`## External References in Office .rels (${report.externalRefs.length})`);
+		lines.push('');
+		lines.push('| Entry | Offset | Type | Target |');
+		lines.push('| :--- | :--- | :--- | :--- |');
+		for (const ref of report.externalRefs) {
+			lines.push(
+				`| \`${mdEscapeCell(ref.entryPath)}\` | \`0x${formatHexOffset(ref.offset, 4)}\` | ${mdEscapeCell(ref.relType ?? '—')} | \`${mdEscapeCell(ref.target)}\` |`
 			);
 		}
 	}
@@ -192,12 +245,11 @@ export function exportReportAsMarkdown(report: InspectionReport) {
 		lines.push('| # | Path | Method | Compressed | Uncompressed | Ratio | CRC-32 | Flags |');
 		lines.push('| ---: | :--- | :--- | ---: | ---: | ---: | :--- | :--- |');
 		for (const entry of report.archiveEntries.slice(0, limit)) {
-			const safePath = entry.name.replace(/\|/g, '\\|');
 			const flags = [entry.encrypted ? 'Encrypted' : '', ...entry.risks.map((r) => r.toUpperCase())]
 				.filter(Boolean)
 				.join(', ');
 			lines.push(
-				`| ${entry.index + 1} | \`${safePath}\` | ${zipMethodName(entry.method)} | ${formatBytes(entry.compressedSize)} | ${formatBytes(entry.uncompressedSize)} | ${entry.isDirectory ? '—' : `${entry.compressionRatio.toFixed(1)}:1`} | \`${(entry.crc32 >>> 0).toString(16).toUpperCase().padStart(8, '0')}\` | ${flags || '—'} |`
+				`| ${entry.index + 1} | \`${mdEscapeCell(entry.name)}\` | ${zipMethodName(entry.method)} | ${formatBytes(entry.compressedSize)} | ${formatBytes(entry.uncompressedSize)} | ${entry.isDirectory ? '—' : `${entry.compressionRatio.toFixed(1)}:1`} | \`${(entry.crc32 >>> 0).toString(16).toUpperCase().padStart(8, '0')}\` | ${flags || '—'} |`
 			);
 		}
 		if (report.archiveEntries.length > limit) {
@@ -205,6 +257,98 @@ export function exportReportAsMarkdown(report: InspectionReport) {
 			lines.push(
 				`*${(report.archiveEntries.length - limit).toLocaleString()} additional entries omitted.*`
 			);
+		}
+	}
+
+	const bookmarks = extras.bookmarks ?? [];
+	if (bookmarks.length > 0) {
+		lines.push('');
+		lines.push(`## Hex Bookmarks (${bookmarks.length})`);
+		lines.push('');
+		lines.push('| Offset | Label | Color | Note |');
+		lines.push('| :--- | :--- | :--- | :--- |');
+		for (const bm of bookmarks) {
+			lines.push(
+				`| \`0x${formatHexOffset(bm.offset, 4)}\` | ${mdEscapeCell(bm.label)} | \`${bm.color}\` | ${mdEscapeCell(bm.note ?? '—')} |`
+			);
+		}
+	}
+
+	const entropyBlocks = extras.entropyBlocks ?? [];
+	if (entropyBlocks.length > 0) {
+		const highBlocks = entropyBlocks
+			.filter((b) => b.entropy >= 7.2)
+			.sort((a, b) => b.entropy - a.entropy);
+		lines.push('');
+		lines.push(`## Entropy Map (${entropyBlocks.length} blocks)`);
+		lines.push('');
+		if (highBlocks.length === 0) {
+			lines.push('No blocks reached the high-entropy threshold (≥ 7.20).');
+		} else {
+			lines.push(`Showing top ${Math.min(30, highBlocks.length)} high-entropy blocks (≥ 7.20):`);
+			lines.push('');
+			lines.push('| Offset | Size | Entropy |');
+			lines.push('| :--- | ---: | ---: |');
+			for (const block of highBlocks.slice(0, 30)) {
+				lines.push(
+					`| \`0x${formatHexOffset(block.offset, 4)}\` | ${formatBytes(block.size)} | ${block.entropy.toFixed(2)} |`
+				);
+			}
+		}
+	}
+
+	if (extras.extractedStrings !== undefined) {
+		const strings = extras.extractedStrings;
+		const counts = countStringTags(strings);
+		const iocs = strings.filter((s) => Boolean(s.tag));
+		lines.push('');
+		lines.push(`## Extracted Strings & IoCs (${strings.length} total)`);
+		lines.push('');
+		lines.push(
+			`- **URLs:** ${counts.url} · **Emails:** ${counts.email} · **IPv4:** ${counts.ip} · **Paths:** ${counts.path}${extras.stringsTruncated ? ' *(scan capped)*' : ''}`
+		);
+		if (iocs.length > 0) {
+			const limit = 200;
+			lines.push('');
+			lines.push('| Offset | Encoding | Tag | Value |');
+			lines.push('| :--- | :--- | :--- | :--- |');
+			for (const item of iocs.slice(0, limit)) {
+				lines.push(
+					`| \`0x${formatHexOffset(item.offset, 4)}\` | ${item.encoding} | ${item.tag?.toUpperCase()} | \`${mdEscapeCell(item.value)}\` |`
+				);
+			}
+			if (iocs.length > limit) {
+				lines.push('');
+				lines.push(
+					`*${(iocs.length - limit).toLocaleString()} additional IoCs omitted (export JSON for full list).*`
+				);
+			}
+		}
+	}
+
+	if (report.isPolyglotZip) {
+		const polyOff =
+			report.polyglotZipOffset !== undefined
+				? ` @ \`0x${formatHexOffset(report.polyglotZipOffset, 4)}\``
+				: '';
+		lines.push(`- **Polyglot ZIP Trailer:** Detected${polyOff}`);
+	}
+
+	if (extras.yaraSummary) {
+		const ys = extras.yaraSummary;
+		lines.push('');
+		lines.push(`## YARA-lite Rule Matches (${ys.matchedRules} of ${ys.totalRules} rules matched)`);
+		const hits = ys.results.filter((r) => r.matched);
+		if (hits.length === 0) {
+			lines.push('');
+			lines.push('No custom rules matched.');
+		} else {
+			lines.push('');
+			for (const hit of hits) {
+				lines.push(
+					`- **[${hit.severity.toUpperCase()}] ${mdEscapeCell(hit.ruleName)}** — ${mdEscapeCell(hit.reason)}`
+				);
+			}
 		}
 	}
 
@@ -353,4 +497,14 @@ export function buildDemoZkencFile(): File {
 	crypto.getRandomValues(bytes.subarray(headerLen)); // High-entropy mock ciphertext
 
 	return new File([bytes], 'demo-vault.zkenc', { type: 'application/octet-stream' });
+}
+
+export function exportDiffAsJson(diff: BinaryDiffReport) {
+	const json = JSON.stringify(diff, null, 2);
+	const baseA = diff.fileAName.replace(/[^\w.-]/g, '_').slice(0, 40) || 'fileA';
+	const baseB = diff.fileBName.replace(/[^\w.-]/g, '_').slice(0, 40) || 'fileB';
+	downloadBlob(
+		new Blob([json], { type: 'application/json' }),
+		`safehex-diff-${baseA}-vs-${baseB}.json`
+	);
 }

@@ -20,7 +20,7 @@
 	let encFilter = $state<'all' | 'ascii' | 'utf16le'>('all');
 	let displayLimit = $state(200);
 	let copiedAll = $state(false);
-	let copiedOffset = $state<number | null>(null);
+	let copiedKey = $state<string | null>(null);
 
 	let tagCounts = $derived.by(() => {
 		const counts = { url: 0, email: 0, ip: 0, path: 0 };
@@ -40,18 +40,27 @@
 		});
 	});
 
-	let visibleStrings = $derived(filteredStrings.slice(0, displayLimit));
+	let visibleStringsView = $derived(
+		filteredStrings.slice(0, displayLimit).map((item) => {
+			const displayedBytes = item.encoding === 'ascii' ? item.value.length : item.value.length * 2;
+			return {
+				item,
+				key: `${item.offset}-${item.encoding}`,
+				isTruncatedValue: item.length > displayedBytes
+			};
+		})
+	);
 
 	function runExtract() {
 		displayLimit = 200;
 		onExtract(minLength, scanLimitMb * 1024 * 1024, 3000);
 	}
 
-	async function copyOne(item: ExtractedString) {
+	async function copyOne(item: ExtractedString, key: string) {
 		await navigator.clipboard.writeText(item.value);
-		copiedOffset = item.offset;
+		copiedKey = key;
 		setTimeout(() => {
-			if (copiedOffset === item.offset) copiedOffset = null;
+			if (copiedKey === key) copiedKey = null;
 		}, 1200);
 	}
 
@@ -186,50 +195,58 @@
 		<div class="px-4 py-12 text-center text-xs text-slate-400">
 			Click <strong>Extract Strings</strong> to scan printable text safely in the background Web Worker.
 		</div>
-	{:else if visibleStrings.length === 0}
+	{:else if visibleStringsView.length === 0}
 		<div class="px-4 py-10 text-center text-xs text-slate-400">
 			No strings match the current filter.
 		</div>
 	{:else}
 		<ul class="divide-y divide-slate-100">
-			{#each visibleStrings as item (`${item.offset}-${item.encoding}`)}
+			{#each visibleStringsView as row (row.key)}
 				<li
 					class="flex flex-wrap items-start justify-between gap-3 px-4 py-2 text-xs hover:bg-slate-50/70"
 				>
 					<div class="min-w-0 flex-1">
 						<div class="mb-0.5 flex flex-wrap items-center gap-1.5">
 							<span class="font-mono text-[11px] text-slate-400">
-								0x{formatHexOffset(item.offset)}
+								0x{formatHexOffset(row.item.offset)}
 							</span>
 							<span
 								class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 uppercase"
 							>
-								{item.encoding}
+								{row.item.encoding}
 							</span>
-							{#if item.tag}
+							{#if row.item.tag}
 								<span
 									class="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase {tagClass(
-										item.tag
+										row.item.tag
 									)}"
 								>
-									{item.tag}
+									{row.item.tag}
+								</span>
+							{/if}
+							{#if row.isTruncatedValue}
+								<span
+									class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500"
+									title="Full string length is {row.item.length} bytes; preview capped at 512 chars"
+								>
+									{row.item.length} B (preview 512)
 								</span>
 							{/if}
 						</div>
-						<p class="font-mono break-all text-slate-800">{item.value}</p>
+						<p class="font-mono break-all text-slate-800">{row.item.value}</p>
 					</div>
 
 					<div class="flex shrink-0 items-center gap-1">
 						<button
 							type="button"
-							onclick={() => copyOne(item)}
+							onclick={() => copyOne(row.item, row.key)}
 							class="rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
 						>
-							{copiedOffset === item.offset ? 'Copied' : 'Copy'}
+							{copiedKey === row.key ? 'Copied' : 'Copy'}
 						</button>
 						<button
 							type="button"
-							onclick={() => onJumpOffset(item.offset)}
+							onclick={() => onJumpOffset(row.item.offset)}
 							class="rounded-md border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100"
 						>
 							Hex
@@ -244,7 +261,7 @@
 				class="flex items-center justify-between border-t border-slate-200 px-4 py-2.5 text-xs text-slate-500"
 			>
 				<span>
-					Showing {visibleStrings.length.toLocaleString()} of {filteredStrings.length.toLocaleString()}
+					Showing {visibleStringsView.length.toLocaleString()} of {filteredStrings.length.toLocaleString()}
 				</span>
 				<button
 					type="button"

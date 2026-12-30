@@ -58,8 +58,8 @@
 		<h2 class="text-lg font-semibold text-slate-900">How It Works &amp; Key Features</h2>
 		<p class="mt-2 text-sm leading-relaxed text-slate-600">
 			Inspecting unknown binaries, encrypted containers, or archive files should never require
-			sending them to a remote server or executing them locally. <strong>SafeHex</strong> analyzes
-			every byte strictly read-only in browser memory — zero uploads, zero execution, zero storage.
+			sending them to a remote server or executing them locally. <strong>SafeHex</strong> analyzes every
+			byte strictly read-only in browser memory — zero uploads, zero execution, zero storage.
 		</p>
 
 		<div class="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -67,8 +67,8 @@
 				<h3 class="text-sm font-semibold text-slate-900">Virtualized Hex &amp; Byte Inspector</h3>
 				<p class="mt-1 text-xs leading-relaxed text-slate-600">
 					Scroll smoothly through large files using paged 4 KiB slices, jump directly to hex or
-					decimal offsets, navigate with keyboard arrows, bookmark bytes, and toggle uppercase/lowercase
-					hex output.
+					decimal offsets, navigate with keyboard arrows, bookmark bytes, and toggle
+					uppercase/lowercase hex output.
 				</p>
 			</div>
 

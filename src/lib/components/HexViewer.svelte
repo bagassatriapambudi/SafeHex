@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-	import type { HexBookmark } from '../types/inspector';
+	import type { HexBookmark, HexHighlightRange } from '../types/inspector';
 	import { formatHexOffset, parseOffsetInput } from '../utils/format';
 
 	interface Props {
@@ -11,8 +11,10 @@
 		searchMatches: number[];
 		activeMatchOffset: number | null;
 		patternLength: number;
+		highlightRange?: HexHighlightRange | null;
 		bookmarks: HexBookmark[];
 		onSelectOffset: (offset: number) => void;
+		onClearHighlight?: () => void;
 		onRequestRange: (offset: number, length: number) => Promise<Uint8Array<ArrayBuffer>>;
 	}
 
@@ -41,8 +43,10 @@
 		searchMatches,
 		activeMatchOffset,
 		patternLength,
+		highlightRange = null,
 		bookmarks,
 		onSelectOffset,
+		onClearHighlight,
 		onRequestRange
 	}: Props = $props();
 
@@ -64,6 +68,13 @@
 	let cachedForFile: File | null = null;
 	const pageCache = new SvelteMap<number, Uint8Array<ArrayBuffer>>();
 	const inFlight = new SvelteSet<number>();
+	const pageOrder: number[] = [];
+
+	function touchPage(page: number) {
+		const idx = pageOrder.indexOf(page);
+		if (idx !== -1) pageOrder.splice(idx, 1);
+		pageOrder.push(page);
+	}
 
 	let totalRows = $derived(Math.max(1, Math.ceil(file.size / BYTES_PER_ROW)));
 	let rawHeight = $derived(totalRows * ROW_HEIGHT);
@@ -86,9 +97,30 @@
 	let startRow = $derived(Math.max(0, firstRow - OVERSCAN));
 	let endRow = $derived(Math.min(totalRows, firstRow + visibleCount + OVERSCAN));
 
-	let bookmarkMap = $derived(
-		new SvelteMap<number, HexBookmark>(bookmarks.map((bm): [number, HexBookmark] => [bm.offset, bm]))
-	);
+	let bookmarkMap = $derived.by(() => {
+		const map = new SvelteMap<number, HexBookmark[]>();
+		for (const bm of bookmarks) {
+			const list = map.get(bm.offset);
+			if (list) list.push(bm);
+			else map.set(bm.offset, [bm]);
+		}
+		return map;
+	});
+
+	function bookmarkUnderlineStyle(bms: HexBookmark[] | undefined): string {
+		if (!bms || bms.length === 0) return '';
+		if (bms.length === 1) {
+			return `box-shadow: inset 0 -2px 0 ${bms[0].color};`;
+		}
+		const step = 100 / bms.length;
+		const stops = bms
+			.map(
+				(bm, i) =>
+					`${bm.color} ${(i * step).toFixed(1)}%, ${bm.color} ${((i + 1) * step).toFixed(1)}%`
+			)
+			.join(', ');
+		return `background-image: linear-gradient(to right, ${stops}); background-repeat: no-repeat; background-position: bottom; background-size: 100% 2px;`;
+	}
 
 	let visibleMatchSet = $derived.by(() => {
 		const offsets: number[] = [];
@@ -110,6 +142,7 @@
 			cachedForFile = activeFile;
 			pageCache.clear();
 			inFlight.clear();
+			pageOrder.length = 0;
 			scrollTop = 0;
 			if (scrollEl) scrollEl.scrollTop = 0;
 			return true;
@@ -122,7 +155,11 @@
 		const lastPage = Math.floor(Math.max(startOffset, endOffset - 1) / PAGE_BYTES);
 
 		for (let p = firstPage; p <= lastPage; p++) {
-			if (pageCache.has(p) || inFlight.has(p)) continue;
+			if (pageCache.has(p)) {
+				touchPage(p);
+				continue;
+			}
+			if (inFlight.has(p)) continue;
 			const pageStart = p * PAGE_BYTES;
 			if (pageStart >= activeFile.size) continue;
 
@@ -130,11 +167,12 @@
 			onRequestRange(pageStart, Math.min(PAGE_BYTES, activeFile.size - pageStart))
 				.then((bytes) => {
 					if (cachedForFile !== activeFile) return;
-					if (pageCache.size >= MAX_CACHED_PAGES) {
-						const oldest = pageCache.keys().next().value;
-						if (oldest !== undefined) pageCache.delete(oldest);
+					if (!pageCache.has(p) && pageCache.size >= MAX_CACHED_PAGES) {
+						const lru = pageOrder.shift();
+						if (lru !== undefined) pageCache.delete(lru);
 					}
 					pageCache.set(p, bytes);
+					touchPage(p);
 				})
 				.catch(() => {
 					// Transient read errors keep cells as ".."
@@ -263,6 +301,14 @@
 		if (visibleMatchSet.has(absOff)) {
 			return 'bg-amber-200 text-slate-900';
 		}
+		if (
+			highlightRange !== null &&
+			highlightRange.length > 0 &&
+			absOff >= highlightRange.offset &&
+			absOff < highlightRange.offset + highlightRange.length
+		) {
+			return 'bg-indigo-100 text-indigo-900 font-medium ring-1 ring-inset ring-indigo-300/80';
+		}
 		if (val === 0x00) return 'text-slate-300 hover:bg-slate-100';
 		if (val !== null && val >= 0x20 && val <= 0x7e) return 'text-slate-900 hover:bg-slate-100';
 		return 'text-indigo-700/80 hover:bg-slate-100';
@@ -292,13 +338,13 @@
 				}
 
 				const val = readByte(absOff);
-				const bm = bookmarkMap.get(absOff);
+				const bms = bookmarkMap.get(absOff);
 				const ascii =
-					val === null
-						? ' '
-						: val >= 0x20 && val <= 0x7e
-							? String.fromCharCode(val)
-							: '.';
+					val === null ? ' ' : val >= 0x20 && val <= 0x7e ? String.fromCharCode(val) : '.';
+				const title =
+					bms && bms.length > 0
+						? `${bms.map((bm) => bm.label).join(' · ')} (0x${formatHexOffset(absOff)})`
+						: `0x${formatHexOffset(absOff)}`;
 
 				cells.push({
 					col,
@@ -307,10 +353,8 @@
 					hex: val === null ? '..' : formatByte(val),
 					ascii,
 					cssClass: byteClass(absOff, val),
-					title: bm
-						? `${bm.label} (0x${formatHexOffset(absOff)})`
-						: `0x${formatHexOffset(absOff)}`,
-					shadowStyle: bm ? `box-shadow: inset 0 -2px 0 ${bm.color};` : '',
+					title,
+					shadowStyle: bookmarkUnderlineStyle(bms),
 					isMidGap: col === 7
 				});
 			}
@@ -349,7 +393,25 @@
 			{/if}
 		</form>
 
-		<div class="flex items-center gap-2">
+		<div class="flex flex-wrap items-center gap-2">
+			{#if highlightRange && highlightRange.length > 0}
+				<span
+					class="inline-flex items-center gap-1.5 rounded-full bg-indigo-100 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-indigo-800 ring-1 ring-indigo-300/70 ring-inset"
+				>
+					<span class="max-w-36 truncate">{highlightRange.label ?? 'Range'}</span>
+					<span>({highlightRange.length.toLocaleString()} B)</span>
+					{#if onClearHighlight}
+						<button
+							type="button"
+							onclick={onClearHighlight}
+							aria-label="Clear byte range highlight"
+							class="cursor-pointer rounded-full px-0.5 text-indigo-600 hover:bg-indigo-200 hover:text-indigo-900"
+						>
+							×
+						</button>
+					{/if}
+				</span>
+			{/if}
 			<button
 				type="button"
 				onclick={() => (uppercaseHex = !uppercaseHex)}

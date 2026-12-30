@@ -1,14 +1,22 @@
 import type {
 	ArchiveEntry,
+	BinaryDiffReport,
+	DiffRegion,
 	EntropyBlock,
+	ExternalReference,
 	ExtractedString,
 	FileHashes,
 	InspectionReport,
 	WorkerCommand,
-	WorkerResponse
+	WorkerResponse,
+	YaraPatternHit,
+	YaraRuleDef,
+	YaraRuleResult
 } from '../types/inspector';
+import { computeStreamingHashes } from '../utils/streamingHash';
+import { compileYaraRules, foldAsciiLower } from '../utils/yaraLite';
 import { calculateEntropyFromCounts } from '../utils/entropy';
-import { parseFormatHeaders } from '../utils/headerParsers';
+import { parseFormatDetails } from '../utils/headerParsers';
 import { attachEntryRisks, runRiskAnalysis, sanitizeEntryFileName } from '../utils/riskRules';
 import { detectSignatures, getFileExtension, HEADER_SCAN_BYTES } from '../utils/signatures';
 
@@ -19,12 +27,19 @@ interface WorkerScopeLike {
 
 const workerScope = self as unknown as WorkerScopeLike;
 
-const MAX_HASH_BYTES = 256 * 1024 * 1024; // 256 MiB cap for Web Crypto full-buffer digest
+const WEBCRYPTO_FAST_HASH_BYTES = 64 * 1024 * 1024; // Hardware Web Crypto up to 64 MiB; streaming above
+const MAX_DIFF_REGIONS = 500;
+const DIFF_SAMPLE_BYTES = 16;
+const YARA_MAX_OFFSETS_PER_PATTERN = 10;
+const YARA_MAX_HITS_PER_PATTERN = 1000;
 const MAX_CD_READ_BYTES = 64 * 1024 * 1024; // 64 MiB cap for ZIP Central Directory
 const MAX_ARCHIVE_ENTRIES = 50_000;
 const MAX_ENTROPY_FULL_BYTES = 64 * 1024 * 1024; // Sample evenly above 64 MiB for responsiveness
 const MAX_EXTRACT_BYTES = 100 * 1024 * 1024; // 100 MiB safety ceiling per extracted entry
 const MAX_STRING_LENGTH = 512;
+const MAX_RELS_FILES = 32;
+const MAX_RELS_ENTRY_BYTES = 256 * 1024; // 256 KiB safety cap per .rels XML
+const MAX_EXTERNAL_REFS = 100;
 
 const ZIP_LIKE_EXTS = new Set([
 	'zip',
@@ -54,6 +69,10 @@ const IPV4_RE = /\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[
 const WIN_PATH_RE = /[a-zA-Z]:\\(?:[^\\/:*?"<>|\r\n]+\\?)+/;
 const UNIX_PATH_RE =
 	/(?:^|\s)\/(?:etc|usr|bin|sbin|var|tmp|home|root|opt|proc|dev|lib)\/[^\s"'<>]*/;
+const REL_TAG_RE = /<Relationship\b([^>]*)\/?>/gi;
+const ATTR_MODE_RE = /\bTargetMode\s*=\s*(['"])\s*external\s*\1/i;
+const ATTR_TARGET_RE = /\bTarget\s*=\s*(['"])([^'"]*)\1/i;
+const ATTR_TYPE_RE = /\bType\s*=\s*(['"])([^'"]*)\1/i;
 
 const CRC32_TABLE = new Uint32Array(256);
 for (let i = 0; i < 256; i++) {
@@ -109,19 +128,25 @@ function bufferToHex(buf: ArrayBuffer): string {
 	return hex;
 }
 
-async function computeFileHashes(file: File): Promise<FileHashes | null> {
-	if (file.size > MAX_HASH_BYTES) return null;
+async function computeFileHashes(
+	file: File,
+	onProgress?: (fraction: number) => void
+): Promise<FileHashes> {
+	if (file.size <= WEBCRYPTO_FAST_HASH_BYTES) {
+		const buf = await file.arrayBuffer();
+		const [sha256Buf, sha1Buf] = await Promise.all([
+			crypto.subtle.digest('SHA-256', buf),
+			crypto.subtle.digest('SHA-1', buf)
+		]);
+		onProgress?.(1);
+		return {
+			sha256: bufferToHex(sha256Buf),
+			sha1: bufferToHex(sha1Buf),
+			mode: 'webcrypto'
+		};
+	}
 
-	const buf = await file.arrayBuffer();
-	const [sha256Buf, sha1Buf] = await Promise.all([
-		crypto.subtle.digest('SHA-256', buf),
-		crypto.subtle.digest('SHA-1', buf)
-	]);
-
-	return {
-		sha256: bufferToHex(sha256Buf),
-		sha1: bufferToHex(sha1Buf)
-	};
+	return computeStreamingHashes(file, onProgress);
 }
 
 /** Fast approximate Shannon entropy over up to 1 MiB for immediate risk screening. */
@@ -165,18 +190,20 @@ function parseDosDateTime(modDate: number, modTime: number): string {
 }
 
 /** Reads ZIP Central Directory metadata strictly without decompressing any payload. */
-async function parseZipArchive(
-	file: File
-): Promise<{ isZipLike: boolean; entries: ArchiveEntry[]; totalUncompressedSize: number }> {
+async function parseZipArchive(file: File): Promise<{
+	isZipLike: boolean;
+	entries: ArchiveEntry[];
+	totalUncompressedSize: number;
+	eocdOffset: number | null;
+}> {
 	if (file.size < 22) {
-		return { isZipLike: false, entries: [], totalUncompressedSize: 0 };
+		return { isZipLike: false, entries: [], totalUncompressedSize: 0, eocdOffset: null };
 	}
 
 	const tailLength = Math.min(file.size, 65535 + 22);
 	const tailOffset = file.size - tailLength;
 	const tail = await readSlice(file, tailOffset, tailLength);
 	const tailView = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
-
 	// Scan backwards for exact EOCD signature (0x06054b50) matching comment length
 	let eocdPos = -1;
 	for (let i = tail.length - 22; i >= 0; i--) {
@@ -190,7 +217,7 @@ async function parseZipArchive(
 	}
 
 	if (eocdPos === -1) {
-		return { isZipLike: false, entries: [], totalUncompressedSize: 0 };
+		return { isZipLike: false, entries: [], totalUncompressedSize: 0, eocdOffset: null };
 	}
 
 	let totalEntries = tailView.getUint16(eocdPos + 10, true);
@@ -220,7 +247,7 @@ async function parseZipArchive(
 	}
 
 	if (totalEntries === 0) {
-		return { isZipLike: true, entries: [], totalUncompressedSize: 0 };
+		return { isZipLike: true, entries: [], totalUncompressedSize: 0, eocdOffset: eocdAbsOffset };
 	}
 
 	if (
@@ -230,7 +257,7 @@ async function parseZipArchive(
 		cdOffset >= file.size ||
 		cdSize <= 0
 	) {
-		return { isZipLike: false, entries: [], totalUncompressedSize: 0 };
+		return { isZipLike: false, entries: [], totalUncompressedSize: 0, eocdOffset: null };
 	}
 
 	const readLen = Math.min(cdSize, MAX_CD_READ_BYTES, file.size - cdOffset);
@@ -333,7 +360,8 @@ async function parseZipArchive(
 	return {
 		isZipLike: entries.length > 0,
 		entries,
-		totalUncompressedSize
+		totalUncompressedSize,
+		eocdOffset: entries.length > 0 ? eocdAbsOffset : null
 	};
 }
 
@@ -344,23 +372,42 @@ async function handleInspectFile(requestId: string, file: File, computeHashes: b
 	const extension = getFileExtension(file.name);
 
 	emitProgress(requestId, 'Parsing format headers...', 25);
-	const headerSections = await parseFormatHeaders(file, header, detectedSignatures);
+	const { sections: headerSections, signals: formatSignals } = await parseFormatDetails(
+		file,
+		header,
+		detectedSignatures
+	);
 
 	const hasZipSig = detectedSignatures.some((m) =>
 		['zip', 'zip-empty', 'zip-spanned'].includes(m.signature.id)
 	);
-	const hasExeSig = detectedSignatures.some((m) => m.signature.id === 'pe');
 
 	let isZipLike = false;
 	let archiveEntries: ArchiveEntry[] = [];
 	let totalUncompressedSize = 0;
+	let externalRefs: ExternalReference[] = [];
+	let isPolyglotZip = false;
+	let polyglotZipOffset: number | undefined;
 
-	if (hasZipSig || ZIP_LIKE_EXTS.has(extension) || hasExeSig) {
-		emitProgress(requestId, 'Reading archive directory safely...', 45);
+	if (file.size >= 22) {
+		emitProgress(requestId, 'Scanning archive directory & polyglot trailer...', 45);
 		const parsed = await parseZipArchive(file);
 		isZipLike = parsed.isZipLike;
 		archiveEntries = parsed.entries;
 		totalUncompressedSize = parsed.totalUncompressedSize;
+		if (isZipLike) {
+			externalRefs = await parseOfficeExternalRels(file, archiveEntries);
+			if (!hasZipSig && !ZIP_LIKE_EXTS.has(extension)) {
+				isPolyglotZip = true;
+				let minOff = Infinity;
+				for (const entry of archiveEntries) {
+					if (entry.localHeaderOffset >= 0 && entry.localHeaderOffset < minOff) {
+						minOff = entry.localHeaderOffset;
+					}
+				}
+				polyglotZipOffset = Number.isFinite(minOff) ? minOff : (parsed.eocdOffset ?? undefined);
+			}
+		}
 	}
 
 	emitProgress(requestId, 'Sampling entropy...', 62);
@@ -368,8 +415,14 @@ async function handleInspectFile(requestId: string, file: File, computeHashes: b
 
 	let hashes: FileHashes | null = null;
 	if (computeHashes) {
-		emitProgress(requestId, 'Computing SHA-256 & SHA-1 hashes...', 78);
-		hashes = await computeFileHashes(file);
+		const label =
+			file.size > WEBCRYPTO_FAST_HASH_BYTES
+				? 'Streaming SHA-256 & SHA-1 hashes...'
+				: 'Computing SHA-256 & SHA-1 hashes...';
+		emitProgress(requestId, label, 70);
+		hashes = await computeFileHashes(file, (fraction) => {
+			emitProgress(requestId, label, 70 + fraction * 20);
+		});
 	}
 
 	emitProgress(requestId, 'Running security heuristics...', 92);
@@ -381,7 +434,11 @@ async function handleInspectFile(requestId: string, file: File, computeHashes: b
 		archiveEntries,
 		isZipLike,
 		totalUncompressedSize,
-		overallEntropy
+		overallEntropy,
+		externalRefs,
+		formatSignals,
+		isPolyglotZip,
+		polyglotZipOffset
 	});
 
 	const flaggedEntries = attachEntryRisks(archiveEntries, findings);
@@ -398,6 +455,10 @@ async function handleInspectFile(requestId: string, file: File, computeHashes: b
 		totalUncompressedSize,
 		findings,
 		overallEntropy,
+		externalRefs,
+		formatSignals,
+		isPolyglotZip,
+		polyglotZipOffset,
 		inspectedAt: new Date().toISOString()
 	};
 
@@ -498,15 +559,25 @@ async function handleExtractStrings(
 	const safeMinLen = Math.max(3, Math.min(64, Math.floor(minLength || 4)));
 	const scanLimit = Math.min(file.size, Math.max(1024, Math.floor(maxBytes || 8 * 1024 * 1024)));
 	const resultCap = Math.max(10, Math.min(20_000, Math.floor(maxResults || 2000)));
-	const chunkSize = 2 * 1024 * 1024; // Keep even so UTF-16LE alignment stays intact across chunks
+	const chunkSize = 2 * 1024 * 1024;
 
 	const results: ExtractedString[] = [];
 	let truncated = scanLimit < file.size;
 
 	let asciiStart = -1;
+	let asciiLen = 0;
 	let asciiBuf = '';
-	let utf16Start = -1;
-	let utf16Buf = '';
+
+	interface Utf16Scanner {
+		start: number;
+		len: number;
+		buf: string;
+	}
+	const utf16Even: Utf16Scanner = { start: -1, len: 0, buf: '' };
+	const utf16Odd: Utf16Scanner = { start: -1, len: 0, buf: '' };
+
+	let hasPrevByte = false;
+	let prevByte = 0;
 
 	const pushResult = (
 		offset: number,
@@ -528,19 +599,21 @@ async function handleExtractStrings(
 	};
 
 	const flushAscii = () => {
-		if (asciiBuf.length >= safeMinLen) {
-			pushResult(asciiStart, asciiBuf.length, 'ascii', asciiBuf);
+		if (asciiLen >= safeMinLen) {
+			pushResult(asciiStart, asciiLen, 'ascii', asciiBuf);
 		}
 		asciiStart = -1;
+		asciiLen = 0;
 		asciiBuf = '';
 	};
 
-	const flushUtf16 = () => {
-		if (utf16Buf.length >= safeMinLen) {
-			pushResult(utf16Start, utf16Buf.length * 2, 'utf16le', utf16Buf);
+	const flushUtf16 = (scanner: Utf16Scanner) => {
+		if (scanner.len >= safeMinLen) {
+			pushResult(scanner.start, scanner.len * 2, 'utf16le', scanner.buf);
 		}
-		utf16Start = -1;
-		utf16Buf = '';
+		scanner.start = -1;
+		scanner.len = 0;
+		scanner.buf = '';
 	};
 
 	let offset = 0;
@@ -551,29 +624,39 @@ async function handleExtractStrings(
 		const chunk = await readSlice(file, offset, readLen);
 		if (chunk.length === 0) break;
 
-		// Scan ASCII printable runs
 		for (let i = 0; i < chunk.length; i++) {
+			const abs = offset + i;
 			const b = chunk[i];
+
+			// ASCII printable run (caps stored text at MAX_STRING_LENGTH without splitting into bogus entries)
 			if (b >= 0x20 && b <= 0x7e) {
-				if (asciiStart === -1) asciiStart = offset + i;
-				asciiBuf += String.fromCharCode(b);
-				if (asciiBuf.length >= MAX_STRING_LENGTH) flushAscii();
+				if (asciiStart === -1) asciiStart = abs;
+				asciiLen++;
+				if (asciiBuf.length < MAX_STRING_LENGTH) {
+					asciiBuf += String.fromCharCode(b);
+				}
 			} else if (asciiStart !== -1) {
 				flushAscii();
 			}
-		}
 
-		// Scan 2-byte aligned UTF-16LE printable runs
-		for (let i = 0; i + 1 < chunk.length; i += 2) {
-			const lo = chunk[i];
-			const hi = chunk[i + 1];
-			if (hi === 0x00 && lo >= 0x20 && lo <= 0x7e) {
-				if (utf16Start === -1) utf16Start = offset + i;
-				utf16Buf += String.fromCharCode(lo);
-				if (utf16Buf.length >= MAX_STRING_LENGTH) flushUtf16();
-			} else if (utf16Start !== -1) {
-				flushUtf16();
+			// UTF-16LE printable runs across both even and odd alignments (cross-chunk safe)
+			if (hasPrevByte) {
+				const pairStart = abs - 1;
+				const isPrintableUtf16 = b === 0x00 && prevByte >= 0x20 && prevByte <= 0x7e;
+				const scanner = (pairStart & 1) === 0 ? utf16Even : utf16Odd;
+				if (isPrintableUtf16) {
+					if (scanner.start === -1) scanner.start = pairStart;
+					scanner.len++;
+					if (scanner.buf.length < MAX_STRING_LENGTH) {
+						scanner.buf += String.fromCharCode(prevByte);
+					}
+				} else if (scanner.start !== -1) {
+					flushUtf16(scanner);
+				}
 			}
+
+			prevByte = b;
+			hasPrevByte = true;
 		}
 
 		offset += chunk.length;
@@ -585,8 +668,9 @@ async function handleExtractStrings(
 	}
 
 	flushAscii();
-	flushUtf16();
-	results.sort((a, b) => a.offset - b.offset);
+	flushUtf16(utf16Even);
+	flushUtf16(utf16Odd);
+	results.sort((a, b) => a.offset - b.offset || a.encoding.localeCompare(b.encoding));
 
 	post({ type: 'STRINGS_DONE', requestId, strings: results, truncated });
 }
@@ -709,15 +793,53 @@ async function inflateRawSafe(
 }
 
 async function handleExtractEntry(requestId: string, file: File, entry: ArchiveEntry) {
+	emitProgress(requestId, 'Extracting & verifying entry in sandbox...', 40);
+	const output = await readZipEntryBytes(file, entry, MAX_EXTRACT_BYTES);
+	emitProgress(requestId, 'Done', 100);
+	post(
+		{
+			type: 'EXTRACT_DONE',
+			requestId,
+			fileName: sanitizeEntryFileName(entry.name),
+			bytes: output
+		},
+		[output.buffer]
+	);
+}
+
+function decodeXmlEntities(input: string): string {
+	return input.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (full, ent: string) => {
+		if (ent === 'amp') return '&';
+		if (ent === 'lt') return '<';
+		if (ent === 'gt') return '>';
+		if (ent === 'quot') return '"';
+		if (ent === 'apos') return "'";
+		if (ent.startsWith('#x')) {
+			const code = parseInt(ent.slice(2), 16);
+			return Number.isFinite(code) ? String.fromCodePoint(code) : full;
+		}
+		if (ent.startsWith('#')) {
+			const code = parseInt(ent.slice(1), 10);
+			return Number.isFinite(code) ? String.fromCodePoint(code) : full;
+		}
+		return full;
+	});
+}
+
+async function readZipEntryBytes(
+	file: File,
+	entry: ArchiveEntry,
+	maxBytes: number
+): Promise<Uint8Array<ArrayBuffer>> {
 	if (entry.isDirectory) {
 		throw new Error('Cannot extract a directory entry.');
 	}
 	if (entry.encrypted) {
 		throw new Error('Encrypted entry cannot be extracted. SafeHex never cracks passwords.');
 	}
-	if (entry.uncompressedSize > MAX_EXTRACT_BYTES || entry.compressedSize > MAX_EXTRACT_BYTES) {
+	if (entry.uncompressedSize > maxBytes || entry.compressedSize > maxBytes) {
 		throw new Error(
-			`Entry exceeds the ${Math.round(MAX_EXTRACT_BYTES / (1024 * 1024))} MiB single-file safety limit.`
+			`Entry exceeds the ${Math.max(1, Math.round(maxBytes / (1024 * 1024)))} MiB safety limit.`
 		);
 	}
 	if (entry.localHeaderOffset < 0 || entry.localHeaderOffset + 30 > file.size) {
@@ -741,21 +863,18 @@ async function handleExtractEntry(requestId: string, file: File, entry: ArchiveE
 		throw new Error('Compressed entry payload extends past end of file.');
 	}
 
-	emitProgress(requestId, 'Extracting single entry in sandbox...', 40);
 	const compressed = await readSlice(file, dataOffset, entry.compressedSize);
-
 	let output: Uint8Array<ArrayBuffer>;
 	if (entry.method === 0) {
 		output = compressed;
 	} else if (entry.method === 8) {
-		output = await inflateRawSafe(compressed, MAX_EXTRACT_BYTES);
+		output = await inflateRawSafe(compressed, maxBytes);
 	} else {
 		throw new Error(
 			`Unsupported ZIP compression method (${entry.method}). Only Store (0) and Deflate (8) are supported.`
 		);
 	}
 
-	emitProgress(requestId, 'Verifying CRC-32 integrity...', 90);
 	const actualCrc = computeCrc32(output);
 	if (actualCrc !== entry.crc32 >>> 0) {
 		throw new Error(
@@ -763,16 +882,377 @@ async function handleExtractEntry(requestId: string, file: File, entry: ArchiveE
 		);
 	}
 
-	emitProgress(requestId, 'Done', 100);
-	post(
-		{
-			type: 'EXTRACT_DONE',
-			requestId,
-			fileName: sanitizeEntryFileName(entry.name),
-			bytes: output
-		},
-		[output.buffer]
+	return output;
+}
+
+/** Bounded static scan of Office/OpenXML `_rels/*.rels` entries for TargetMode="External". */
+async function parseOfficeExternalRels(
+	file: File,
+	entries: ArchiveEntry[]
+): Promise<ExternalReference[]> {
+	const relEntries = entries
+		.filter((e) => {
+			if (e.isDirectory || e.encrypted) return false;
+			if (e.method !== 0 && e.method !== 8) return false;
+			if (e.compressedSize > MAX_RELS_ENTRY_BYTES || e.uncompressedSize > MAX_RELS_ENTRY_BYTES) {
+				return false;
+			}
+			return /(?:^|\/)_rels\/[^/]+\.rels$/i.test(e.name);
+		})
+		.slice(0, MAX_RELS_FILES);
+
+	if (relEntries.length === 0) return [];
+
+	const decoder = new TextDecoder('utf-8', { fatal: false });
+	const refs: ExternalReference[] = [];
+
+	for (const entry of relEntries) {
+		if (refs.length >= MAX_EXTERNAL_REFS) break;
+		try {
+			const bytes = await readZipEntryBytes(file, entry, MAX_RELS_ENTRY_BYTES);
+			const xml = decoder.decode(bytes);
+			REL_TAG_RE.lastIndex = 0;
+			let match: RegExpExecArray | null;
+			while ((match = REL_TAG_RE.exec(xml)) !== null) {
+				const attrs = match[1];
+				if (!ATTR_MODE_RE.test(attrs)) continue;
+				const targetMatch = ATTR_TARGET_RE.exec(attrs);
+				if (!targetMatch) continue;
+				const typeMatch = ATTR_TYPE_RE.exec(attrs);
+				const rawType = typeMatch ? decodeXmlEntities(typeMatch[2]) : undefined;
+				refs.push({
+					entryPath: entry.name,
+					offset: entry.localHeaderOffset,
+					target: decodeXmlEntities(targetMatch[2]),
+					relType: rawType ? rawType.split('/').pop() : undefined
+				});
+				if (refs.length >= MAX_EXTERNAL_REFS) break;
+			}
+		} catch {
+			// Skip malformed or corrupted .rels entries without aborting file inspection
+		}
+	}
+
+	return refs;
+}
+
+async function handleCompareFiles(
+	requestId: string,
+	fileA: File,
+	fileB: File,
+	maxScanBytes: number
+) {
+	const commonLength = Math.min(fileA.size, fileB.size);
+	const maxLength = Math.max(fileA.size, fileB.size);
+	const scanCap = maxScanBytes > 0 ? Math.min(maxLength, Math.floor(maxScanBytes)) : maxLength;
+	const scanTruncated = scanCap < maxLength;
+	const chunkSize = 2 * 1024 * 1024;
+
+	const regions: DiffRegion[] = [];
+	let totalRegionsDetected = 0;
+	let regionsTruncated = false;
+	let differingBytes = 0;
+	let identicalPrefixBytes = -1;
+
+	let openRegion: DiffRegion | null = null;
+
+	const flushRegion = () => {
+		if (!openRegion) return;
+		totalRegionsDetected++;
+		if (regions.length < MAX_DIFF_REGIONS) {
+			regions.push(openRegion);
+		} else {
+			regionsTruncated = true;
+		}
+		openRegion = null;
+	};
+
+	let pos = 0;
+	let lastPercent = -1;
+
+	while (pos < scanCap) {
+		const readLen = Math.min(chunkSize, scanCap - pos);
+		const [chunkA, chunkB] = await Promise.all([
+			pos < fileA.size ? readSlice(fileA, pos, readLen) : Promise.resolve(new Uint8Array(0)),
+			pos < fileB.size ? readSlice(fileB, pos, readLen) : Promise.resolve(new Uint8Array(0))
+		]);
+
+		for (let i = 0; i < readLen; i++) {
+			const abs = pos + i;
+			const hasA = i < chunkA.length;
+			const hasB = i < chunkB.length;
+			const bA = hasA ? chunkA[i] : -1;
+			const bB = hasB ? chunkB[i] : -1;
+
+			if (hasA && hasB && bA === bB) {
+				flushRegion();
+				continue;
+			}
+
+			if (identicalPrefixBytes === -1) identicalPrefixBytes = abs;
+			differingBytes++;
+
+			const kind: DiffRegion['kind'] = hasA && hasB ? 'modified' : hasB ? 'added-b' : 'only-a';
+
+			if (openRegion && openRegion.kind === kind) {
+				openRegion.length++;
+				if (hasA && openRegion.sampleA.length < DIFF_SAMPLE_BYTES) openRegion.sampleA.push(bA);
+				if (hasB && openRegion.sampleB.length < DIFF_SAMPLE_BYTES) openRegion.sampleB.push(bB);
+				if (openRegion.length > DIFF_SAMPLE_BYTES) openRegion.truncated = true;
+			} else {
+				flushRegion();
+				openRegion = {
+					offset: abs,
+					length: 1,
+					kind,
+					sampleA: hasA ? [bA] : [],
+					sampleB: hasB ? [bB] : [],
+					truncated: false
+				};
+			}
+		}
+
+		pos += readLen;
+		const pct = scanCap > 0 ? Math.round((pos / scanCap) * 100) : 100;
+		if (pct !== lastPercent && (pct % 5 === 0 || pos >= scanCap)) {
+			lastPercent = pct;
+			emitProgress(requestId, 'Comparing files byte-by-byte...', pct);
+		}
+	}
+
+	flushRegion();
+
+	const report: BinaryDiffReport = {
+		fileAName: fileA.name,
+		fileASize: fileA.size,
+		fileBName: fileB.name,
+		fileBSize: fileB.size,
+		commonLength,
+		maxLength,
+		comparedBytes: scanCap,
+		differingBytes,
+		sizeDiff: fileB.size - fileA.size,
+		identicalPrefixBytes: identicalPrefixBytes === -1 ? scanCap : identicalPrefixBytes,
+		scanTruncated,
+		regions,
+		totalRegionsDetected,
+		regionsTruncated
+	};
+
+	post({ type: 'DIFF_DONE', requestId, report });
+}
+
+async function handleRunYaraRules(
+	requestId: string,
+	file: File,
+	rules: YaraRuleDef[],
+	overallEntropy: number | null,
+	maxScanBytes: number
+) {
+	const compiled = compileYaraRules(rules);
+	const ext = getFileExtension(file.name);
+	const entropyUsed = overallEntropy !== null ? overallEntropy : await sampleOverallEntropy(file);
+
+	// Track per-rule metadata eligibility & pattern match accumulators
+	interface PatternTracker {
+		ruleIdx: number;
+		patternId: string;
+		type: YaraPatternHit['type'];
+		bytes: (number | null)[];
+		nocaseAscii: boolean;
+		matchCount: number;
+		offsets: number[];
+	}
+
+	const ruleGuardReasons: (string | null)[] = compiled.map(({ rule }) => {
+		if (rule.extensions && rule.extensions.length > 0 && !rule.extensions.includes(ext)) {
+			return `Extension .${ext || '(none)'} not in [${rule.extensions.join(', ')}]`;
+		}
+		if (rule.minSize !== undefined && file.size < rule.minSize) {
+			return `Size ${file.size.toLocaleString()} B < min ${rule.minSize.toLocaleString()} B`;
+		}
+		if (rule.maxSize !== undefined && file.size > rule.maxSize) {
+			return `Size ${file.size.toLocaleString()} B > max ${rule.maxSize.toLocaleString()} B`;
+		}
+		if (rule.minEntropy !== undefined && (entropyUsed === null || entropyUsed < rule.minEntropy)) {
+			return `Entropy ${entropyUsed !== null ? entropyUsed.toFixed(2) : '—'} < min ${rule.minEntropy.toFixed(2)}`;
+		}
+		if (rule.maxEntropy !== undefined && (entropyUsed === null || entropyUsed > rule.maxEntropy)) {
+			return `Entropy ${entropyUsed !== null ? entropyUsed.toFixed(2) : '—'} > max ${rule.maxEntropy.toFixed(2)}`;
+		}
+		return null;
+	});
+
+	const trackers: PatternTracker[] = [];
+	let maxPatternLen = 0;
+
+	for (let rIdx = 0; rIdx < compiled.length; rIdx++) {
+		if (ruleGuardReasons[rIdx] !== null) continue;
+		for (const p of compiled[rIdx].patterns) {
+			if (p.bytes.length > maxPatternLen) maxPatternLen = p.bytes.length;
+			trackers.push({
+				ruleIdx: rIdx,
+				patternId: p.patternId,
+				type: p.type,
+				bytes: p.bytes,
+				nocaseAscii: p.nocaseAscii,
+				matchCount: 0,
+				offsets: []
+			});
+		}
+	}
+
+	const scanLimit = maxScanBytes > 0 ? Math.min(file.size, Math.floor(maxScanBytes)) : file.size;
+	const truncated = trackers.length > 0 && scanLimit < file.size;
+
+	if (trackers.length > 0 && scanLimit > 0) {
+		const chunkSize = 4 * 1024 * 1024;
+		const overlap = Math.max(0, maxPatternLen - 1);
+		let pos = 0;
+		let lastPercent = -1;
+
+		while (pos < scanLimit) {
+			const readLen = Math.min(chunkSize + overlap, file.size - pos);
+			const chunk = await readSlice(file, pos, readLen);
+			const stepLimit = Math.min(chunkSize, scanLimit - pos, chunk.length);
+
+			for (let t = 0; t < trackers.length; t++) {
+				const tr = trackers[t];
+				if (tr.matchCount >= YARA_MAX_HITS_PER_PATTERN) continue;
+				const pat = tr.bytes;
+				const patLen = pat.length;
+				if (patLen === 0 || patLen > chunk.length) continue;
+
+				const first = pat[0];
+				const nocase = tr.nocaseAscii;
+				const isUtf16 = tr.type === 'utf16le';
+
+				for (let i = 0; i < stepLimit; i++) {
+					if (i + patLen > chunk.length) break;
+
+					if (first !== null) {
+						const b0 = chunk[i];
+						const cmp0 = nocase && (!isUtf16 || chunk[i + 1] === 0x00) ? foldAsciiLower(b0) : b0;
+						if (cmp0 !== first) continue;
+					}
+
+					let matched = true;
+					for (let j = 1; j < patLen; j++) {
+						const expected = pat[j];
+						if (expected === null) continue;
+						const actual = chunk[i + j];
+						const foldThis = nocase && (!isUtf16 || ((j & 1) === 0 && chunk[i + j + 1] === 0x00));
+						const cmp = foldThis ? foldAsciiLower(actual) : actual;
+						if (cmp !== expected) {
+							matched = false;
+							break;
+						}
+					}
+
+					if (matched) {
+						tr.matchCount++;
+						if (tr.offsets.length < YARA_MAX_OFFSETS_PER_PATTERN) {
+							tr.offsets.push(pos + i);
+						}
+						if (tr.matchCount >= YARA_MAX_HITS_PER_PATTERN) break;
+					}
+				}
+			}
+
+			pos += chunkSize;
+			const pct = Math.round((Math.min(pos, scanLimit) / scanLimit) * 100);
+			if (pct !== lastPercent && (pct % 10 === 0 || pos >= scanLimit)) {
+				lastPercent = pct;
+				emitProgress(requestId, 'Evaluating YARA-lite rules...', pct);
+			}
+		}
+	}
+
+	const hitsByRule = new Map<number, YaraPatternHit[]>();
+	for (const tr of trackers) {
+		if (tr.matchCount === 0) continue;
+		const hit: YaraPatternHit = {
+			patternId: tr.patternId,
+			type: tr.type,
+			matchCount: tr.matchCount,
+			offsets: tr.offsets,
+			length: tr.bytes.length
+		};
+		const list = hitsByRule.get(tr.ruleIdx);
+		if (list) list.push(hit);
+		else hitsByRule.set(tr.ruleIdx, [hit]);
+	}
+
+	const results: YaraRuleResult[] = [];
+	let matchedRules = 0;
+
+	for (let rIdx = 0; rIdx < compiled.length; rIdx++) {
+		const { rule, patterns } = compiled[rIdx];
+		const failReason = ruleGuardReasons[rIdx];
+		const patternHits = hitsByRule.get(rIdx) ?? [];
+
+		let matched: boolean;
+		let reason: string;
+
+		if (failReason !== null) {
+			matched = false;
+			reason = failReason;
+		} else if (patterns.length === 0) {
+			matched = true;
+			reason = 'Matched metadata / entropy guards';
+		} else {
+			const distinctMatched = patternHits.length;
+			const cond = rule.condition ?? 'all';
+			if (cond === 'all') {
+				matched = distinctMatched === patterns.length;
+				reason = `Matched ${distinctMatched}/${patterns.length} patterns (condition: all)`;
+			} else if (cond === 'any') {
+				matched = distinctMatched >= 1;
+				reason = `Matched ${distinctMatched}/${patterns.length} patterns (condition: any)`;
+			} else {
+				const need = Math.min(cond, patterns.length);
+				matched = distinctMatched >= need;
+				reason = `Matched ${distinctMatched}/${patterns.length} patterns (condition: ≥ ${need})`;
+			}
+		}
+
+		if (matched) matchedRules++;
+		results.push({
+			ruleId: rule.id,
+			ruleName: rule.name,
+			description: rule.description,
+			severity: rule.severity,
+			matched,
+			reason,
+			patternHits
+		});
+	}
+
+	const severityWeight: Record<YaraRuleResult['severity'], number> = {
+		critical: 4,
+		high: 3,
+		medium: 2,
+		info: 1
+	};
+	results.sort(
+		(a, b) =>
+			Number(b.matched) - Number(a.matched) ||
+			severityWeight[b.severity] - severityWeight[a.severity] ||
+			a.ruleName.localeCompare(b.ruleName)
 	);
+
+	post({
+		type: 'YARA_DONE',
+		requestId,
+		summary: {
+			totalRules: compiled.length,
+			matchedRules,
+			scannedBytes: trackers.length > 0 ? scanLimit : 0,
+			truncated,
+			entropyUsed,
+			results
+		}
+	});
 }
 
 workerScope.onmessage = (event: MessageEvent<WorkerCommand>) => {
@@ -803,6 +1283,18 @@ workerScope.onmessage = (event: MessageEvent<WorkerCommand>) => {
 				break;
 			case 'EXTRACT_ENTRY':
 				await handleExtractEntry(msg.requestId, msg.file, msg.entry);
+				break;
+			case 'COMPARE_FILES':
+				await handleCompareFiles(msg.requestId, msg.fileA, msg.fileB, msg.maxScanBytes);
+				break;
+			case 'RUN_YARA_RULES':
+				await handleRunYaraRules(
+					msg.requestId,
+					msg.file,
+					msg.rules,
+					msg.overallEntropy,
+					msg.maxScanBytes
+				);
 				break;
 		}
 	};

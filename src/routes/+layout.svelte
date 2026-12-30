@@ -13,6 +13,27 @@
 
 	let isHome = $derived(normalizePath(page.url.pathname) === normalizePath(resolve('/')));
 	let isAbout = $derived(normalizePath(page.url.pathname) === normalizePath(resolve('/about')));
+	let isOnline = $state(true);
+	let offlineReady = $state(false);
+
+	$effect(() => {
+		isOnline = navigator.onLine;
+		const handleOnline = () => (isOnline = true);
+		const handleOffline = () => (isOnline = false);
+		window.addEventListener('online', handleOnline);
+		window.addEventListener('offline', handleOffline);
+
+		if ('serviceWorker' in navigator) {
+			void navigator.serviceWorker.ready.then(() => {
+				offlineReady = true;
+			});
+		}
+
+		return () => {
+			window.removeEventListener('online', handleOnline);
+			window.removeEventListener('offline', handleOffline);
+		};
+	});
 </script>
 
 <svelte:head>
@@ -27,10 +48,23 @@
 				<div class="flex items-center gap-2">
 					<span class="text-base font-bold tracking-tight">SafeHex</span>
 					<span
-						class="hidden rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-600 ring-1 ring-inset ring-indigo-600/15 sm:inline-block"
+						class="hidden rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-600 ring-1 ring-indigo-600/15 ring-inset sm:inline-block"
 					>
 						Read-Only
 					</span>
+					{#if !isOnline}
+						<span
+							class="hidden rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800 ring-1 ring-amber-600/20 ring-inset sm:inline-block"
+						>
+							Offline Mode
+						</span>
+					{:else if offlineReady}
+						<span
+							class="hidden rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-600/15 ring-inset sm:inline-block"
+						>
+							Offline Ready
+						</span>
+					{/if}
 				</div>
 			</a>
 

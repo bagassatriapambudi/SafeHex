@@ -40,6 +40,8 @@ export interface RiskFinding {
 	entryPath?: string;
 	/** Optional byte offset to jump to in Hex Viewer */
 	offset?: number;
+	/** Optional byte length to highlight in Hex Viewer */
+	length?: number;
 }
 
 export interface ArchiveEntry {
@@ -82,12 +84,95 @@ export interface HexBookmark {
 export interface FileHashes {
 	sha256: string;
 	sha1: string;
+	mode?: 'webcrypto' | 'streaming';
+}
+
+export type DiffRegionKind = 'modified' | 'added-b' | 'only-a';
+
+export interface DiffRegion {
+	offset: number;
+	length: number;
+	kind: DiffRegionKind;
+	sampleA: number[];
+	sampleB: number[];
+	truncated: boolean;
+}
+
+export interface BinaryDiffReport {
+	fileAName: string;
+	fileASize: number;
+	fileBName: string;
+	fileBSize: number;
+	commonLength: number;
+	maxLength: number;
+	comparedBytes: number;
+	differingBytes: number;
+	sizeDiff: number;
+	identicalPrefixBytes: number;
+	scanTruncated: boolean;
+	regions: DiffRegion[];
+	totalRegionsDetected: number;
+	regionsTruncated: boolean;
+}
+
+export interface YaraPatternDef {
+	id: string;
+	type: 'hex' | 'ascii' | 'utf16le';
+	value: string;
+	nocase?: boolean;
+}
+
+export interface YaraRuleDef {
+	id: string;
+	name: string;
+	description?: string;
+	severity: RiskSeverity;
+	enabled?: boolean;
+	/** 'all' (default), 'any', or minimum distinct pattern count */
+	condition?: 'all' | 'any' | number;
+	minSize?: number;
+	maxSize?: number;
+	minEntropy?: number;
+	maxEntropy?: number;
+	extensions?: string[];
+	patterns?: YaraPatternDef[];
+}
+
+export interface YaraPatternHit {
+	patternId: string;
+	type: YaraPatternDef['type'];
+	matchCount: number;
+	/** First up to 10 byte offsets */
+	offsets: number[];
+	/** Matched byte length for HexViewer range highlight */
+	length: number;
+}
+
+export interface YaraRuleResult {
+	ruleId: string;
+	ruleName: string;
+	description?: string;
+	severity: RiskSeverity;
+	matched: boolean;
+	reason: string;
+	patternHits: YaraPatternHit[];
+}
+
+export interface YaraScanSummary {
+	totalRules: number;
+	matchedRules: number;
+	scannedBytes: number;
+	truncated: boolean;
+	entropyUsed: number | null;
+	results: YaraRuleResult[];
 }
 
 export interface HeaderField {
 	label: string;
 	value: string;
 	offset?: number;
+	/** Optional byte span length to highlight in Hex Viewer */
+	length?: number;
 }
 
 /** Generic metadata section so future format parsers (PE, ELF, WASM, ZKENC) plug in cleanly. */
@@ -111,6 +196,99 @@ export interface InspectionReport {
 	findings: RiskFinding[];
 	overallEntropy: number | null;
 	inspectedAt: string;
+	externalRefs?: ExternalReference[];
+	formatSignals?: FormatSignals;
+	isPolyglotZip?: boolean;
+	polyglotZipOffset?: number;
+}
+
+export interface ExternalReference {
+	entryPath: string;
+	offset: number;
+	target: string;
+	relType?: string;
+}
+
+export interface ExportExtras {
+	bookmarks?: HexBookmark[];
+	entropyBlocks?: EntropyBlock[];
+	entropyOverall?: number | null;
+	extractedStrings?: ExtractedString[];
+	stringsTruncated?: boolean;
+	yaraSummary?: YaraScanSummary | null;
+}
+
+export interface HexHighlightRange {
+	offset: number;
+	length: number;
+	label?: string;
+}
+
+export interface PeSectionInfo {
+	name: string;
+	virtualAddress: number;
+	virtualSize: number;
+	rawOffset: number;
+	rawSize: number;
+	characteristics: number;
+	flags: string[];
+	isRwx: boolean;
+	entropy: number | null;
+	sampled: boolean;
+	packerHint?: string;
+}
+
+export interface PeSignals {
+	isPe: boolean;
+	is64Bit: boolean;
+	isDll: boolean;
+	isDotNet: boolean;
+	hasAuthenticode: boolean;
+	certTableOffset?: number;
+	certTableSize?: number;
+	overlayOffset: number | null;
+	overlaySize: number;
+	overlayEntropy: number | null;
+	sections: PeSectionInfo[];
+}
+
+export interface PdfKeywordHit {
+	keyword: string;
+	count: number;
+	firstOffset: number;
+	severity: RiskSeverity;
+}
+
+export interface PdfSignals {
+	version: string | null;
+	encrypted: boolean;
+	keywordHits: PdfKeywordHit[];
+	eofOffset: number | null;
+	trailingBytes: number;
+	trailingSignature?: string;
+	scanTruncated: boolean;
+}
+
+export interface JpegSignals {
+	width: number | null;
+	height: number | null;
+	hasExif: boolean;
+	exifOffset: number | null;
+	exifLength: number;
+	hasGps: boolean;
+	gpsCoords: string | null;
+	software: string | null;
+	camera: string | null;
+	eoiOffset: number | null;
+	trailingBytes: number;
+	trailingSignature?: string;
+	eoiScanMethod: 'full' | 'tail' | 'not-found';
+}
+
+export interface FormatSignals {
+	pe?: PeSignals;
+	pdf?: PdfSignals;
+	jpeg?: JpegSignals;
 }
 
 export type WorkerCommand =
@@ -137,6 +315,23 @@ export type WorkerCommand =
 			requestId: string;
 			file: File;
 			entry: ArchiveEntry;
+	  }
+	| {
+			type: 'COMPARE_FILES';
+			requestId: string;
+			fileA: File;
+			fileB: File;
+			/** 0 means compare full length */
+			maxScanBytes: number;
+	  }
+	| {
+			type: 'RUN_YARA_RULES';
+			requestId: string;
+			file: File;
+			rules: YaraRuleDef[];
+			overallEntropy: number | null;
+			/** 0 means scan full file */
+			maxScanBytes: number;
 	  };
 
 export type WorkerResponse =
@@ -152,4 +347,6 @@ export type WorkerResponse =
 			fileName: string;
 			bytes: Uint8Array<ArrayBuffer>;
 	  }
-	| { type: 'ERROR'; requestId: string; message: string };
+	| { type: 'ERROR'; requestId: string; message: string }
+	| { type: 'DIFF_DONE'; requestId: string; report: BinaryDiffReport }
+	| { type: 'YARA_DONE'; requestId: string; summary: YaraScanSummary };

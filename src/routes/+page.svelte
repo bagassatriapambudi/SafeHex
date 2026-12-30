@@ -8,14 +8,21 @@
 	import EntropyBar from '#lib/components/EntropyBar.svelte';
 	import HexViewer from '#lib/components/HexViewer.svelte';
 	import StringsPanel from '#lib/components/StringsPanel.svelte';
+	import BinaryDiffPanel from '#lib/components/BinaryDiffPanel.svelte';
+	import YaraLitePanel from '#lib/components/YaraLitePanel.svelte';
 	import type {
 		ArchiveEntry,
+		BinaryDiffReport,
 		EntropyBlock,
+		ExportExtras,
 		ExtractedString,
 		HexBookmark,
+		HexHighlightRange,
 		InspectionReport,
 		WorkerCommand,
-		WorkerResponse
+		WorkerResponse,
+		YaraRuleDef,
+		YaraScanSummary
 	} from '../lib/types/inspector';
 	import { classifyEntropy } from '../lib/utils/entropy';
 	import {
@@ -28,10 +35,14 @@
 		formatHexOffset,
 		severityMeta
 	} from '../lib/utils/format';
-	import { sanitizeEntryFileName, summarizeSeverity } from '../lib/utils/riskRules';
+	import {
+		escapeBidiChars,
+		sanitizeEntryFileName,
+		summarizeSeverity
+	} from '../lib/utils/riskRules';
 	import { parseHexSearchQuery, textToSearchPattern } from '../lib/utils/signatures';
 
-	type WorkspaceTab = 'overview' | 'hex' | 'archive' | 'strings';
+	type WorkspaceTab = 'overview' | 'hex' | 'archive' | 'strings' | 'diff' | 'yara';
 
 	interface PendingRange {
 		resolve: (bytes: Uint8Array<ArrayBuffer>) => void;
@@ -42,6 +53,7 @@
 		'ZIP / JAR / APK',
 		'DOCX / XLSX',
 		'EXE / DLL',
+		'JPEG / EXIF',
 		'ELF',
 		'WASM',
 		'SQLite 3',
@@ -58,6 +70,8 @@
 	let activeStringsId = '';
 	let activeSearchId = '';
 	let activeExtractId = '';
+	let activeDiffId = '';
+	let activeYaraId = '';
 	let dragDepth = 0;
 	let toastTimer: ReturnType<typeof setTimeout> | null = null;
 	const pendingRanges = new SvelteMap<string, PendingRange>();
@@ -67,6 +81,7 @@
 	let activeTab = $state<WorkspaceTab>('overview');
 	let isDragging = $state(false);
 	let computeHashesOption = $state(true);
+	let highlightRange = $state<HexHighlightRange | null>(null);
 
 	let isInspecting = $state(false);
 	let progressStage = $state('');
@@ -101,6 +116,14 @@
 	let stringsHasRun = $state(false);
 	let isExtractingStrings = $state(false);
 
+	// Binary diff state
+	let diffReport = $state<BinaryDiffReport | null>(null);
+	let isDiffing = $state(false);
+
+	// YARA-lite state
+	let yaraSummary = $state<YaraScanSummary | null>(null);
+	let isRunningYara = $state(false);
+
 	// Safe single-entry extraction modal
 	let pendingExtractEntry = $state<ArchiveEntry | null>(null);
 	let isExtractingEntry = $state(false);
@@ -132,26 +155,32 @@
 		pendingExtractEntry ? sanitizeEntryFileName(pendingExtractEntry.name) : ''
 	);
 	let workspaceTabs = $derived<{ key: WorkspaceTab; label: string; count: number | null }[]>([
-		{
-			key: 'overview',
-			label: 'Overview & Risk',
-			count: report ? report.findings.length : null
-		},
+		{ key: 'overview', label: 'Overview & Risk', count: report ? report.findings.length : null },
 		{ key: 'hex', label: 'Hex Inspector', count: null },
 		{
 			key: 'archive',
 			label: 'Archive Tree',
 			count: report?.isZipLike ? report.archiveEntries.length : null
 		},
+		{ key: 'strings', label: 'Strings', count: stringsHasRun ? extractedStrings.length : null },
 		{
-			key: 'strings',
-			label: 'Strings',
-			count: stringsHasRun ? extractedStrings.length : null
-		}
+			key: 'diff',
+			label: 'Binary Diff',
+			count: diffReport ? diffReport.totalRegionsDetected : null
+		},
+		{ key: 'yara', label: 'YARA-lite', count: yaraSummary ? yaraSummary.matchedRules : null }
 	]);
+
 	let isBusy = $derived(
-		isInspecting || isComputingEntropy || isExtractingStrings || isSearching || isExtractingEntry
+		isInspecting ||
+			isComputingEntropy ||
+			isExtractingStrings ||
+			isSearching ||
+			isExtractingEntry ||
+			isDiffing ||
+			isRunningYara
 	);
+	let safeFileName = $derived(activeFile ? escapeBidiChars(activeFile.name) : '');
 
 	function nextId(prefix: string): string {
 		return `${prefix}-${++reqCounter}`;
@@ -178,16 +207,24 @@
 		worker?.postMessage(cmd);
 	}
 
-	function requestRange(offset: number, length: number): Promise<Uint8Array<ArrayBuffer>> {
-		const file = activeFile;
-		if (!file || !worker) {
-			return Promise.reject(new Error('No active file loaded.'));
+	function requestRangeForFile(
+		file: File,
+		offset: number,
+		length: number
+	): Promise<Uint8Array<ArrayBuffer>> {
+		if (!worker) {
+			return Promise.reject(new Error('Worker not ready.'));
 		}
 		const requestId = nextId('rng');
 		return new Promise((resolve, reject) => {
 			pendingRanges.set(requestId, { resolve, reject });
 			postToWorker({ type: 'READ_RANGE', requestId, file, offset, length });
 		});
+	}
+
+	function requestRange(offset: number, length: number): Promise<Uint8Array<ArrayBuffer>> {
+		if (!activeFile) return Promise.reject(new Error('No active file loaded.'));
+		return requestRangeForFile(activeFile, offset, length);
 	}
 
 	async function loadSelectedBytes(offset: number) {
@@ -205,12 +242,7 @@
 		}
 	}
 
-	$effect(() => {
-		const instance = new Worker(new URL('../lib/workers/inspector.worker.ts', import.meta.url), {
-			type: 'module'
-		});
-		worker = instance;
-
+	function attachWorkerHandlers(instance: Worker) {
 		instance.onmessage = (event: MessageEvent<WorkerResponse>) => {
 			const msg = event.data;
 
@@ -232,20 +264,41 @@
 				}
 				if (msg.requestId === activeInspectId) {
 					isInspecting = false;
+					progressStage = '';
+					progressPercent = 0;
 					errorMessage = msg.message;
 				} else if (msg.requestId === activeEntropyId) {
 					isComputingEntropy = false;
+					progressStage = '';
+					progressPercent = 0;
 					errorMessage = msg.message;
 				} else if (msg.requestId === activeStringsId) {
 					isExtractingStrings = false;
+					progressStage = '';
+					progressPercent = 0;
 					errorMessage = msg.message;
 				} else if (msg.requestId === activeSearchId) {
 					isSearching = false;
+					progressStage = '';
+					progressPercent = 0;
 					searchError = msg.message;
 				} else if (msg.requestId === activeExtractId) {
 					isExtractingEntry = false;
+					progressStage = '';
+					progressPercent = 0;
+					errorMessage = msg.message;
+				} else if (msg.requestId === activeDiffId) {
+					isDiffing = false;
+					progressStage = '';
+					progressPercent = 0;
+					errorMessage = msg.message;
+				} else if (msg.requestId === activeYaraId) {
+					isRunningYara = false;
+					progressStage = '';
+					progressPercent = 0;
 					errorMessage = msg.message;
 				}
+
 				return;
 			}
 
@@ -255,7 +308,9 @@
 					msg.requestId === activeEntropyId ||
 					msg.requestId === activeStringsId ||
 					msg.requestId === activeSearchId ||
-					msg.requestId === activeExtractId
+					msg.requestId === activeExtractId ||
+					msg.requestId === activeDiffId ||
+					msg.requestId === activeYaraId
 				) {
 					progressStage = msg.stage;
 					progressPercent = msg.percent;
@@ -281,6 +336,7 @@
 				entropyOverall = msg.overall;
 				isComputingEntropy = false;
 				progressStage = '';
+				progressPercent = 0;
 				return;
 			}
 
@@ -290,6 +346,7 @@
 				stringsHasRun = true;
 				isExtractingStrings = false;
 				progressStage = '';
+				progressPercent = 0;
 				return;
 			}
 
@@ -298,6 +355,7 @@
 				searchTruncated = msg.truncated;
 				isSearching = false;
 				progressStage = '';
+				progressPercent = 0;
 				if (msg.matches.length > 0) {
 					activeMatchIndex = 0;
 					jumpToOffset(msg.matches[0]);
@@ -311,22 +369,124 @@
 			if (msg.type === 'EXTRACT_DONE' && msg.requestId === activeExtractId) {
 				isExtractingEntry = false;
 				progressStage = '';
+				progressPercent = 0;
 				downloadBlob(new Blob([msg.bytes], { type: 'application/octet-stream' }), msg.fileName);
 				showToast(`Extracted ${msg.fileName} (CRC-32 verified)`);
+				return;
+			}
+
+			if (msg.type === 'DIFF_DONE' && msg.requestId === activeDiffId) {
+				diffReport = msg.report;
+				isDiffing = false;
+				progressStage = '';
+				progressPercent = 0;
+				return;
+			}
+
+			if (msg.type === 'YARA_DONE' && msg.requestId === activeYaraId) {
+				yaraSummary = msg.summary;
+				isRunningYara = false;
+				progressStage = '';
+				progressPercent = 0;
+				return;
 			}
 		};
 
+		instance.onerror = (event: ErrorEvent) => {
+			if (worker !== instance) return;
+			for (const pending of pendingRanges.values()) {
+				pending.reject(new Error(event.message || 'Worker crashed.'));
+			}
+			pendingRanges.clear();
+			isInspecting = false;
+			isComputingEntropy = false;
+			isExtractingStrings = false;
+			isSearching = false;
+			isExtractingEntry = false;
+			isDiffing = false;
+			isRunningYara = false;
+			progressStage = '';
+			progressPercent = 0;
+			errorMessage = event.message || 'Web Worker encountered an unexpected error.';
+		};
+	}
+
+	function spawnWorker(): Worker {
+		const instance = new Worker(new URL('../lib/workers/inspector.worker.ts', import.meta.url), {
+			type: 'module'
+		});
+		attachWorkerHandlers(instance);
+		worker = instance;
+		return instance;
+	}
+
+	function terminateWorker(reason = 'Worker terminated.') {
+		for (const pending of pendingRanges.values()) {
+			pending.reject(new Error(reason));
+		}
+		pendingRanges.clear();
+		if (worker) {
+			worker.terminate();
+			worker = null;
+		}
+	}
+
+	function buildExportExtras(): ExportExtras {
+		return {
+			bookmarks,
+			entropyBlocks,
+			entropyOverall,
+			extractedStrings: stringsHasRun ? extractedStrings : undefined,
+			stringsTruncated,
+			yaraSummary
+		};
+	}
+
+	function startBinaryDiff(fileA: File, fileB: File, maxScanBytes: number) {
+		if (!worker) spawnWorker();
+		isDiffing = true;
+		errorMessage = '';
+		const requestId = nextId('diff');
+		activeDiffId = requestId;
+		postToWorker({ type: 'COMPARE_FILES', requestId, fileA, fileB, maxScanBytes });
+	}
+
+	function startYaraScan(rules: YaraRuleDef[], maxScanBytes: number) {
+		if (!activeFile) return;
+		if (!worker) spawnWorker();
+		isRunningYara = true;
+		errorMessage = '';
+		progressStage = 'Running YARA-lite rules...';
+		progressPercent = 0;
+		const requestId = nextId('yara');
+		activeYaraId = requestId;
+		try {
+			postToWorker({
+				type: 'RUN_YARA_RULES',
+				requestId,
+				file: activeFile,
+				rules: $state.snapshot(rules),
+				overallEntropy: displayEntropy,
+				maxScanBytes
+			});
+		} catch (err) {
+			isRunningYara = false;
+			activeYaraId = '';
+			progressStage = '';
+			progressPercent = 0;
+			errorMessage =
+				err instanceof Error ? err.message : 'Failed to send YARA scan request to worker.';
+		}
+	}
+
+	$effect(() => {
+		spawnWorker();
 		return () => {
 			if (toastTimer) {
 				clearTimeout(toastTimer);
 				toastTimer = null;
 			}
-			for (const pending of pendingRanges.values()) {
-				pending.reject(new Error('Worker terminated.'));
-			}
-			pendingRanges.clear();
-			instance.terminate();
-			worker = null;
+			terminateWorker('Worker terminated.');
 		};
 	});
 
@@ -409,11 +569,27 @@
 	}
 
 	function resetWorkspace() {
+		const shouldResetWorker =
+			isInspecting ||
+			isComputingEntropy ||
+			isExtractingStrings ||
+			isSearching ||
+			isExtractingEntry ||
+			isDiffing ||
+			isRunningYara ||
+			pendingRanges.size > 0;
+
 		activeInspectId = '';
 		activeEntropyId = '';
 		activeStringsId = '';
 		activeSearchId = '';
 		activeExtractId = '';
+		activeDiffId = '';
+		activeYaraId = '';
+		diffReport = null;
+		isDiffing = false;
+		yaraSummary = null;
+		isRunningYara = false;
 		activeFile = null;
 		report = null;
 		activeTab = 'overview';
@@ -421,6 +597,7 @@
 		dismissToast();
 		progressStage = '';
 		progressPercent = 0;
+		isInspecting = false;
 		entropyBlocks = [];
 		entropyOverall = null;
 		isComputingEntropy = false;
@@ -432,17 +609,25 @@
 		searchPatternLen = 0;
 		searchTruncated = false;
 		activeMatchIndex = -1;
+		isSearching = false;
 		searchError = '';
 		extractedStrings = [];
 		stringsTruncated = false;
 		stringsHasRun = false;
 		isExtractingStrings = false;
 		pendingExtractEntry = null;
+		isExtractingEntry = false;
+		highlightRange = null;
+
+		if (shouldResetWorker) {
+			terminateWorker('Workspace reset.');
+			spawnWorker();
+		}
 	}
 
 	function startInspect(file: File) {
-		if (!worker) return;
 		resetWorkspace();
+		if (!worker) spawnWorker();
 		activeFile = file;
 		isInspecting = true;
 		progressStage = 'Starting local inspection...';
@@ -484,14 +669,26 @@
 
 	function handleSelectOffset(offset: number) {
 		selectedOffset = offset;
+		if (
+			highlightRange &&
+			(offset < highlightRange.offset || offset >= highlightRange.offset + highlightRange.length)
+		) {
+			highlightRange = null;
+		}
 		void loadSelectedBytes(offset);
 	}
 
-	function jumpToOffset(offset: number) {
+	function jumpToOffset(offset: number, length?: number, label?: string) {
 		if (!activeFile || activeFile.size === 0) return;
 		const clamped = Math.max(0, Math.min(activeFile.size - 1, Math.floor(offset)));
 		activeTab = 'hex';
 		selectedOffset = clamped;
+		if (length !== undefined && length > 0) {
+			const safeLen = Math.min(Math.floor(length), activeFile.size - clamped);
+			highlightRange = safeLen > 0 ? { offset: clamped, length: safeLen, label } : null;
+		} else {
+			highlightRange = null;
+		}
 		hexJumpRequest = { offset: clamped, seq: ++jumpSeq };
 		void loadSelectedBytes(clamped);
 	}
@@ -542,13 +739,31 @@
 	function confirmSafeExtract() {
 		const entry = pendingExtractEntry;
 		if (!entry || !activeFile || !worker) return;
+		const plainEntry = $state.snapshot(entry);
+
 		pendingExtractEntry = null;
 		isExtractingEntry = true;
 		errorMessage = '';
+		progressStage = 'Extracting entry...';
+		progressPercent = 0;
 
 		const requestId = nextId('extract');
 		activeExtractId = requestId;
-		postToWorker({ type: 'EXTRACT_ENTRY', requestId, file: activeFile, entry });
+		try {
+			postToWorker({
+				type: 'EXTRACT_ENTRY',
+				requestId,
+				file: activeFile,
+				entry: plainEntry
+			});
+		} catch (err) {
+			isExtractingEntry = false;
+			activeExtractId = '';
+			progressStage = '';
+			progressPercent = 0;
+			errorMessage =
+				err instanceof Error ? err.message : 'Failed to send extraction request to worker.';
+		}
 	}
 
 	async function copyText(text: string, label: string) {
@@ -584,9 +799,7 @@
 			class="flex flex-col items-center rounded-3xl border-2 border-dashed border-indigo-400 bg-white/95 px-12 py-10 text-center shadow-2xl"
 		>
 			<p class="text-base font-bold text-slate-900">Drop file to inspect in SafeHex</p>
-			<p class="mt-1 text-xs text-slate-500">
-				Read-only analysis in browser memory — zero uploads
-			</p>
+			<p class="mt-1 text-xs text-slate-500">Read-only analysis in browser memory — zero uploads</p>
 		</div>
 	</div>
 {/if}
@@ -601,7 +814,7 @@
 					· Binary &amp; Archive Inspector
 				</span>
 			</h1>
-			<p class="mx-auto mt-2.5 max-w-xl text-sm leading-relaxed text-balance text-slate-600">
+			<p class="mx-auto mt-2.5 max-w-2xl text-sm leading-relaxed text-balance text-slate-600">
 				Inspect suspicious archives, check true magic bytes, detect Zip-Slip or zip bombs, analyze
 				Shannon entropy, extract strings, and browse multi-gigabyte binaries directly in browser
 				memory.
@@ -618,7 +831,7 @@
 				: 'border-slate-300 bg-white'}"
 		>
 			<div
-				class="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-indigo-50 font-mono text-xl font-bold text-indigo-600 ring-1 ring-inset ring-indigo-600/15"
+				class="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-indigo-50 font-mono text-xl font-bold text-indigo-600 ring-1 ring-indigo-600/15 ring-inset"
 			>
 				0x
 			</div>
@@ -662,7 +875,7 @@
 					bind:checked={computeHashesOption}
 					class="h-3.5 w-3.5 rounded text-indigo-600 accent-indigo-600"
 				/>
-				<span>Compute SHA-256 &amp; SHA-1 hashes (auto-skipped above 256 MiB)</span>
+				<span>Compute SHA-256 & SHA-1 hashes (streams chunk-by-chunk above 64 MiB)</span>
 			</label>
 
 			<div class="mt-6 flex flex-wrap items-center justify-center gap-1.5">
@@ -731,14 +944,21 @@
 				<div class="flex flex-wrap items-start justify-between gap-4">
 					<div class="min-w-0 flex-1">
 						<div class="flex flex-wrap items-center gap-2">
-							<h2 class="truncate text-base font-bold text-slate-900" title={activeFile.name}>
-								{activeFile.name}
+							<h2 class="truncate text-base font-bold text-slate-900" title={safeFileName}>
+								{safeFileName}
 							</h2>
 							{#if summaryMeta}
 								<span
 									class="rounded-full px-2.5 py-0.5 text-[11px] font-semibold {summaryMeta.badgeClass}"
 								>
 									{summaryMeta.label}
+								</span>
+							{/if}
+							{#if report?.isPolyglotZip}
+								<span
+									class="rounded-full bg-red-100 px-2.5 py-0.5 text-[11px] font-semibold text-red-800 ring-1 ring-red-600/20 ring-inset"
+								>
+									Polyglot ZIP
 								</span>
 							{/if}
 						</div>
@@ -758,14 +978,14 @@
 						{#if report}
 							<button
 								type="button"
-								onclick={() => report && exportReportAsJson(report)}
+								onclick={() => report && exportReportAsJson(report, buildExportExtras())}
 								class="cursor-pointer rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
 							>
 								Export JSON
 							</button>
 							<button
 								type="button"
-								onclick={() => report && exportReportAsMarkdown(report)}
+								onclick={() => report && exportReportAsMarkdown(report, buildExportExtras())}
 								class="cursor-pointer rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
 							>
 								Export MD
@@ -958,10 +1178,18 @@
 													{#if item.finding.offset !== undefined}
 														<button
 															type="button"
-															onclick={() => jumpToOffset(item.finding.offset ?? 0)}
+															onclick={() =>
+																jumpToOffset(
+																	item.finding.offset ?? 0,
+																	item.finding.length,
+																	item.finding.title
+																)}
 															class="cursor-pointer rounded-lg bg-white px-2 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 ring-1 ring-slate-200 transition hover:bg-indigo-50"
 														>
-															0x{formatHexOffset(item.finding.offset, 4)}
+															0x{formatHexOffset(item.finding.offset, 4)}{item.finding.length &&
+															item.finding.length > 1
+																? ` (${item.finding.length.toLocaleString()}B)`
+																: ''}
 														</button>
 													{/if}
 												</div>
@@ -1020,10 +1248,7 @@
 											</div>
 										</div>
 									{:else}
-										<p class="text-xs text-slate-500">
-											Hashes disabled or skipped (files over 256 MiB are skipped to protect browser
-											memory).
-										</p>
+										<p class="text-xs text-slate-500">Hashes disabled by user.</p>
 									{/if}
 								</section>
 
@@ -1044,13 +1269,16 @@
 														<span class="font-bold text-slate-900">{m.signature.name}</span>
 														<button
 															type="button"
-															onclick={() => jumpToOffset(m.offset)}
+															onclick={() =>
+																jumpToOffset(m.offset, m.signature.bytes.length, m.signature.name)}
 															class="cursor-pointer font-mono text-[11px] font-semibold text-indigo-600 hover:underline"
 														>
 															@ 0x{formatHexOffset(m.offset, 2)}
 														</button>
 													</div>
-													<div class="mt-1 flex flex-wrap gap-2 font-mono text-[11px] text-slate-500">
+													<div
+														class="mt-1 flex flex-wrap gap-2 font-mono text-[11px] text-slate-500"
+													>
 														<span>{m.hexPattern}</span>
 														<span>· {m.signature.mime}</span>
 													</div>
@@ -1083,10 +1311,14 @@
 														{#if field.offset !== undefined}
 															<button
 																type="button"
-																onclick={() => jumpToOffset(field.offset ?? 0)}
+																onclick={() =>
+																	jumpToOffset(field.offset ?? 0, field.length, field.label)}
 																class="shrink-0 cursor-pointer text-[10px] font-semibold text-indigo-600 hover:underline"
 															>
-																0x{formatHexOffset(field.offset, 2)}
+																0x{formatHexOffset(field.offset, 2)}{field.length &&
+																field.length > 1
+																	? ` (${field.length.toLocaleString()}B)`
+																	: ''}
 															</button>
 														{/if}
 													</dd>
@@ -1186,8 +1418,10 @@
 							{searchMatches}
 							{activeMatchOffset}
 							patternLength={searchPatternLen}
+							{highlightRange}
 							{bookmarks}
 							onSelectOffset={handleSelectOffset}
+							onClearHighlight={() => (highlightRange = null)}
 							onRequestRange={requestRange}
 						/>
 						<ByteInspector
@@ -1226,6 +1460,23 @@
 					hasRun={stringsHasRun}
 					isScanning={isExtractingStrings}
 					onExtract={startStringsScan}
+					onJumpOffset={jumpToOffset}
+				/>
+			{:else if activeTab === 'diff'}
+				<BinaryDiffPanel
+					primaryFile={activeFile}
+					{diffReport}
+					isComparing={isDiffing}
+					onCompare={startBinaryDiff}
+					onRequestRange={requestRangeForFile}
+					onJumpPrimaryOffset={jumpToOffset}
+				/>
+			{:else if activeTab === 'yara'}
+				<YaraLitePanel
+					fileSize={activeFile.size}
+					summary={yaraSummary}
+					isScanning={isRunningYara}
+					onRun={startYaraScan}
 					onJumpOffset={jumpToOffset}
 				/>
 			{/if}
